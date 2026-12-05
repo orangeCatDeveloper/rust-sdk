@@ -269,7 +269,8 @@ impl CachedTx {
         session_id: &SessionId,
         event_store: Option<Arc<dyn EventStore>>,
     ) -> Self {
-        Self::new(tx, None, 0, format!("{session_id}:common"), event_store)
+        // Index 0 is the standalone GET priming event id.
+        Self::new(tx, None, 1, format!("{session_id}:common"), event_store)
     }
 
     fn next_event_id(&self) -> EventId {
@@ -328,21 +329,34 @@ impl CachedTx {
         });
     }
 
-    async fn sync(&mut self, index: usize) -> Result<(), SessionError> {
+    fn replay_start_after(&self, last_index: usize) -> Result<usize, SessionError> {
+        if last_index >= self.next_event_id().index {
+            return Err(SessionError::InvalidEventId);
+        }
         let Some(front) = self.cache.front() else {
-            return Ok(());
+            return Ok(0);
         };
-        let front_event_id = front
+        let front_index = front
             .event_id
             .as_deref()
             .unwrap_or_default()
-            .parse::<EventId>()?;
-        let sync_index = index.saturating_sub(front_event_id.index);
-        if sync_index > self.cache.len() {
-            // invalid index
-            return Err(SessionError::InvalidEventId);
-        }
-        for message in self.cache.iter().skip(sync_index) {
+            .parse::<EventId>()?
+            .index;
+        Ok((last_index + 1)
+            .checked_sub(front_index)
+            .unwrap_or_else(|| {
+                tracing::warn!(
+                    last_index,
+                    front_index,
+                    stream_id = %self.stream_id,
+                    "Last-Event-ID is older than the replay cache; some events were evicted"
+                );
+                0
+            }))
+    }
+
+    async fn replay_from(&mut self, start: usize) -> Result<(), SessionError> {
+        for message in self.cache.iter().skip(start) {
             let send_result = self.tx.send(message.clone()).await;
             if send_result.is_err() {
                 let event_id: EventId = message.event_id.as_deref().unwrap_or_default().parse()?;
@@ -351,6 +365,12 @@ impl CachedTx {
         }
         Ok(())
     }
+}
+
+enum CommonReplay {
+    Nothing,
+    All,
+    After(usize),
 }
 
 struct HttpRequestWise {
@@ -696,10 +716,10 @@ impl LocalSessionWorker {
                     .get_mut(&http_request_id)
                     .ok_or(SessionError::ChannelClosed(Some(http_request_id)))?;
                 let is_completed = request_wise.completed_at.is_some();
+                let start = request_wise.tx.replay_start_after(last_event_id.index)?;
                 let (tx, rx) = tokio::sync::mpsc::channel(self.session_config.channel_capacity);
                 request_wise.tx.tx = tx;
-                let index = last_event_id.index;
-                request_wise.tx.sync(index).await?;
+                request_wise.tx.replay_from(start).await?;
                 if is_completed {
                     // Drop the sender after replaying so the stream ends
                     // instead of hanging indefinitely.
@@ -712,7 +732,7 @@ impl LocalSessionWorker {
                 })
             }
             None => {
-                self.resume_or_shadow_common(Some(last_event_id.index))
+                self.resume_or_shadow_common(CommonReplay::After(last_event_id.index))
                     .await
             }
         }
@@ -721,8 +741,12 @@ impl LocalSessionWorker {
     async fn establish_common_channel(
         &mut self,
     ) -> Result<StreamableHttpMessageReceiver, SessionError> {
-        let last_event_index = self.event_store.is_none().then_some(0);
-        self.resume_or_shadow_common(last_event_index).await
+        let replay = if self.event_store.is_none() {
+            CommonReplay::All
+        } else {
+            CommonReplay::Nothing
+        };
+        self.resume_or_shadow_common(replay).await
     }
 
     /// Resume the common channel, or create a shadow stream if the primary is
@@ -730,8 +754,8 @@ impl LocalSessionWorker {
     ///
     /// When the primary common channel is dead (receiver dropped), replace it
     /// so this stream becomes the new primary notification channel. Cached
-    /// messages are replayed from `last_event_index` so the client receives
-    /// any events it missed (including server-initiated requests).
+    /// messages are replayed as `replay` says so the client receives any
+    /// events it missed (including server-initiated requests).
     ///
     /// When the primary is still active, create a "shadow" stream — an idle SSE
     /// connection kept alive by keep-alive pings. This prevents multiple
@@ -739,7 +763,7 @@ impl LocalSessionWorker {
     /// killing each other by repeatedly replacing the common channel sender.
     async fn resume_or_shadow_common(
         &mut self,
-        last_event_index: Option<usize>,
+        replay: CommonReplay,
     ) -> Result<StreamableHttpMessageReceiver, SessionError> {
         let is_replacing_dead_primary = self.common.tx.is_closed();
         let capacity = if is_replacing_dead_primary {
@@ -751,9 +775,16 @@ impl LocalSessionWorker {
         if is_replacing_dead_primary {
             // Primary common channel is dead — replace it.
             tracing::debug!("Replacing dead common channel with new primary");
+            let start = match replay {
+                CommonReplay::Nothing => None,
+                CommonReplay::All => Some(0),
+                CommonReplay::After(last_index) => {
+                    Some(self.common.replay_start_after(last_index)?)
+                }
+            };
             self.common.tx = tx;
-            if let Some(last_event_index) = last_event_index {
-                self.common.sync(last_event_index).await?;
+            if let Some(start) = start {
+                self.common.replay_from(start).await?;
             }
         } else {
             // Primary common channel is still active. Create a shadow stream
@@ -1587,14 +1618,17 @@ mod completed_channel_resume_tests {
             .await
             .unwrap();
         let replayed = drain_receiver(resumed).await;
+        let replayed_ids: Vec<_> = replayed.iter().map(|ev| ev.event_id.as_deref()).collect();
+        assert_eq!(
+            replayed_ids,
+            [Some("2/0")],
+            "resume after 1/0 must replay only later events, got: {replayed:?}"
+        );
         assert!(
-            replayed.iter().any(|ev| {
-                ev.event_id.as_deref() == Some("2/0")
-                    && matches!(
-                        ev.message.as_deref(),
-                        Some(ServerJsonRpcMessage::Response(resp)) if resp.id == req_id
-                    )
-            }),
+            matches!(
+                replayed[0].message.as_deref(),
+                Some(ServerJsonRpcMessage::Response(resp)) if resp.id == req_id
+            ),
             "expected response 2/0 to be replayed after close_sse_stream, got: {replayed:?}"
         );
     }
@@ -1961,5 +1995,136 @@ mod completed_channel_resume_tests {
             "idle keep_alive timeout must not be extended by cache eviction wakeup"
         );
         drop(handle);
+    }
+}
+
+#[cfg(test)]
+mod replay_after_last_event_id_tests {
+    use super::*;
+
+    fn event_ids(rx: &mut Receiver<ServerSseMessage>) -> Vec<String> {
+        let mut ids = Vec::new();
+        while let Ok(message) = rx.try_recv() {
+            ids.push(message.event_id.unwrap_or_default());
+        }
+        ids
+    }
+
+    async fn cache_with_events(capacity: usize, sent: usize) -> CachedTx {
+        let (tx, _) = tokio::sync::mpsc::channel(capacity);
+        let mut cached = CachedTx::new(tx, None, 0, "test-stream".into(), None);
+        for _ in 0..sent {
+            cached.send_priming(Duration::from_millis(1)).await.unwrap();
+        }
+        cached
+    }
+
+    #[tokio::test]
+    async fn replay_skips_the_event_named_by_last_event_id() {
+        let mut cached = cache_with_events(4, 4).await;
+        let (tx, mut rx) = tokio::sync::mpsc::channel(4);
+        cached.tx = tx;
+
+        let start = cached.replay_start_after(1).unwrap();
+        cached.replay_from(start).await.unwrap();
+
+        assert_eq!(event_ids(&mut rx), ["2", "3"]);
+    }
+
+    #[tokio::test]
+    async fn replay_after_evicted_events_starts_at_the_oldest_cached_event() {
+        let cached = cache_with_events(2, 4).await;
+
+        assert_eq!(cached.replay_start_after(0).unwrap(), 0);
+        assert_eq!(cached.replay_start_after(1).unwrap(), 0);
+        assert_eq!(cached.replay_start_after(3).unwrap(), 2);
+    }
+
+    #[tokio::test]
+    async fn replay_after_an_unsent_event_is_rejected() {
+        let cached = cache_with_events(2, 4).await;
+        assert!(matches!(
+            cached.replay_start_after(4),
+            Err(SessionError::InvalidEventId)
+        ));
+
+        let empty = cache_with_events(2, 0).await;
+        assert!(matches!(
+            empty.replay_start_after(0),
+            Err(SessionError::InvalidEventId)
+        ));
+    }
+
+    fn list_changed() -> ServerJsonRpcMessage {
+        ServerJsonRpcMessage::notification(ServerNotification::ToolListChangedNotification(
+            Default::default(),
+        ))
+    }
+
+    #[tokio::test]
+    async fn common_channel_numbers_events_after_the_priming_id() {
+        let (_handle, mut worker) = create_local_session("test-session", SessionConfig::default());
+        let primary = worker.establish_common_channel().await.unwrap();
+        worker.handle_server_message(list_changed()).await.unwrap();
+        drop(primary);
+
+        let mut resumed = worker
+            .resume(EventId {
+                http_request_id: None,
+                index: 0,
+            })
+            .await
+            .unwrap();
+        assert_eq!(event_ids(&mut resumed.inner), ["1"]);
+    }
+
+    #[tokio::test]
+    async fn resume_does_not_resend_a_received_common_event() {
+        let (_handle, mut worker) = create_local_session("test-session", SessionConfig::default());
+        let mut primary = worker.establish_common_channel().await.unwrap();
+        worker.handle_server_message(list_changed()).await.unwrap();
+        worker.handle_server_message(list_changed()).await.unwrap();
+        let received = event_ids(&mut primary.inner);
+        drop(primary);
+
+        let mut resumed = worker.resume(received[0].parse().unwrap()).await.unwrap();
+        assert_eq!(event_ids(&mut resumed.inner), received[1..]);
+    }
+
+    #[tokio::test]
+    async fn new_common_stream_replays_whole_cache_after_eviction() {
+        let config = SessionConfig {
+            channel_capacity: 2,
+            ..SessionConfig::default()
+        };
+        let (_handle, mut worker) = create_local_session("test-session", config);
+        drop(worker.establish_common_channel().await.unwrap());
+        for _ in 0..3 {
+            worker.handle_server_message(list_changed()).await.unwrap();
+        }
+
+        let mut fresh = worker.establish_common_channel().await.unwrap();
+        assert_eq!(event_ids(&mut fresh.inner), ["2", "3"]);
+        drop(fresh);
+
+        let mut resumed = worker
+            .resume(EventId {
+                http_request_id: None,
+                index: 2,
+            })
+            .await
+            .unwrap();
+        assert_eq!(event_ids(&mut resumed.inner), ["3"]);
+        drop(resumed);
+
+        assert!(matches!(
+            worker
+                .resume(EventId {
+                    http_request_id: None,
+                    index: 4,
+                })
+                .await,
+            Err(SessionError::InvalidEventId)
+        ));
     }
 }
